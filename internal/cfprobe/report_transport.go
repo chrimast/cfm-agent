@@ -784,7 +784,7 @@ func isAuthConfigHTTPStatus(statusCode int) bool {
 
 func isWSSScheduleInactiveReason(reason string) bool {
 	reason = strings.ToLower(strings.TrimSpace(reason))
-	return reason == agentWSSScheduleInactive || reason == agentWSSScheduleEmpty || reason == agentWSSScheduleDisabled
+	return reason == agentWSSScheduleInactive || reason == agentWSSScheduleEmpty || reason == agentWSSScheduleDisabled || reason == "wss_idle_http"
 }
 
 func wssScheduleInactiveFromHandshake(err *wsHandshakeError) (string, bool) {

@@ -563,6 +563,17 @@ func TestWSSScheduleInactiveHandshakeIsSoftReject(t *testing.T) {
 		t.Fatalf("text wssScheduleInactiveFromHandshake() = %q, %v", reason, ok)
 	}
 
+	reason, ok = wssScheduleInactiveFromHandshake(&wsHandshakeError{
+		StatusCode: http.StatusConflict,
+		Headers: http.Header{
+			"X-Agent-Wss-Mode":   []string{"inactive"},
+			"X-Agent-Wss-Reason": []string{"wss_idle_http"},
+		},
+	})
+	if !ok || reason != "wss_idle_http" {
+		t.Fatalf("idle http wssScheduleInactiveFromHandshake() = %q, %v", reason, ok)
+	}
+
 	_, ok = wssScheduleInactiveFromHandshake(&wsHandshakeError{
 		StatusCode: http.StatusForbidden,
 		Body:       `{"error":"Forbidden","code":403}`,
