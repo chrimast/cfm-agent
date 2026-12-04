@@ -3,6 +3,7 @@
 package cfprobe
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -157,6 +158,13 @@ func deepUninstall(paths Paths) []string {
 		return userUninstallResiduals(paths)
 	}
 	stopUnixAutostart(paths)
+	if runtime.GOOS == "linux" && paths.ConfigDir == "/etc/config/cf-probe" {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		if err := removeManagedProxyServices(ctx, paths.ConfigDir, filepath.Dir(paths.ServiceFile), runProxyOperationCommand); err != nil {
+			return []string{err.Error()}
+		}
+	}
 	removeUnixAutostart(paths)
 	removeInstalledFiles(paths)
 	if runtime.GOOS == "darwin" {

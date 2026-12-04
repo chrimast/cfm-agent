@@ -3,12 +3,14 @@ package cfprobe
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"os/signal"
 	"path/filepath"
 	"regexp"
@@ -55,6 +57,9 @@ type Agent struct {
 	wssRuntimeMu             sync.Mutex
 	wssRuntimeDisabledAt     time.Time
 	wssRuntimeDisabledReason string
+	proxyManager             *proxyNodeManager
+	proxyToken               string
+	proxyMu                  sync.Mutex
 }
 
 const (
@@ -185,6 +190,14 @@ func Run(configFile string, debug bool, version string) error {
 		prevTime:     time.Now(),
 		wake:         make(chan struct{}, 1),
 		remoteConfig: make(chan remoteConfigRequest, 4),
+	}
+	if token := strings.TrimSpace(os.Getenv("CFM_PROXY_TOKEN")); len(token) == 43 && safeProxyToken(token) && runtime.GOOS == "linux" && isRootUser() && paths.ConfigDir == "/etc/config/cf-probe" && fileExists("/run/systemd/system") && strings.HasPrefix(cfg.WorkerURL, "https://") {
+		a.proxyManager = newProxyNodeManager(paths.ConfigDir, nil, nil)
+		a.proxyToken = token
+		a.proxyManager.recoverProxyReleases()
+	} else if proxyReleaseSupported() && isRootUser() && paths.ConfigDir == "/etc/config/cf-probe" && fileExists("/run/systemd/system") {
+		// Finish local recovery even if remote proxy management was disabled.
+		newProxyNodeManager(paths.ConfigDir, nil, nil).recoverProxyReleases()
 	}
 	a.reporter = newReportTransport(a)
 	a.basic = collectBasicStats()
@@ -320,7 +333,7 @@ func (a *Agent) usesWSS() bool {
 }
 
 func (a *Agent) usesWSSConfig(cfg Config) bool {
-	if !persistentUsesWSSConfig(cfg) {
+	if a.proxyManager != nil || !persistentUsesWSSConfig(cfg) {
 		return false
 	}
 	disabled, _ := a.wssRuntimeDisabled()
@@ -696,9 +709,14 @@ func (a *Agent) postReportBody(cfg Config, body []byte, sampleCount int, fallbac
 	req.Header.Set("X-Agent-Config-Schema", configSchemaVersion)
 	req.Header.Set("X-Agent-Version", a.version)
 	req.Header.Set("X-Agent-Config-Md5", firstNonEmpty(cfg.ConfigMD5, "none"))
+	proxyEnabled := a.addProxyHeaders(req)
 
 	started := time.Now()
-	resp, err := sharedReportHTTPClient(8*time.Second, usePublicDNSResolver(cfg)).Do(req)
+	client := sharedReportHTTPClient(8*time.Second, usePublicDNSResolver(cfg))
+	if proxyEnabled {
+		client = &http.Client{Transport: client.Transport, Timeout: client.Timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		a.log.warnf("%s failed: %v", label, err)
 		return 0, err
@@ -708,8 +726,54 @@ func (a *Agent) postReportBody(cfg Config, body []byte, sampleCount int, fallbac
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
 	respHeaders := resp.Header
 	reportHTTPCode := resp.StatusCode
+	if proxyEnabled && reportHTTPCode >= 200 && reportHTTPCode < 300 {
+		a.handleProxyResponse(respHeaders)
+	}
 	a.handleTimedReportResponse(reportHTTPCode, respBody, respHeaders, started, headerReceived)
 	return reportHTTPCode, nil
+}
+
+func (a *Agent) addProxyHeaders(req *http.Request) bool {
+	if a.proxyManager == nil || a.proxyToken == "" || req.URL.Scheme != "https" {
+		return false
+	}
+	req.Header.Set("X-CFSM-Proxy-Token", a.proxyToken)
+	capabilities := "profiles-v2, node-params-v1, reality-scan-v2, node-options-v1, xhttp-vision-v1, core-ops-v1"
+	if proxyReleaseSupported() {
+		capabilities += ", core-release-v1"
+	}
+	req.Header.Set("X-CFSM-Proxy-Capabilities", capabilities)
+	if result := a.proxyManager.pendingResult(); result != nil {
+		data, _ := json.Marshal(result)
+		req.Header.Set(proxyResultHeader, base64.RawURLEncoding.EncodeToString(data))
+	}
+	return true
+}
+
+func (a *Agent) handleProxyResponse(headers http.Header) {
+	if a.proxyManager == nil {
+		return
+	}
+	encoded := strings.TrimSpace(headers.Get(proxyTaskHeader))
+	ack := strings.TrimSpace(headers.Get(proxyAckHeader))
+	if (encoded == "" && ack == "") || !a.proxyMu.TryLock() {
+		return
+	}
+	go func() {
+		defer a.proxyMu.Unlock()
+		if err := a.proxyManager.acknowledge(ack); err != nil {
+			a.log.warnf("代理任务确认失败: %v", err)
+			return
+		}
+		if encoded != "" {
+			a.mu.RLock()
+			publicIP := a.probes.IPv4
+			a.mu.RUnlock()
+			if _, err := a.proxyManager.applyEncodedTaskFrom(encoded, publicIP); err != nil {
+				a.log.warnf("代理任务失败: %v", err)
+			}
+		}
+	}()
 }
 
 func (a *Agent) samplesForReport() []map[string]any {

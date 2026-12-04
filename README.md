@@ -30,6 +30,21 @@ curl -fsSL https://raw.githubusercontent.com/chrimast/cfm-agent/main/install.sh 
 
 仍可用 `--install-user=cfm` 装到独立用户，但面板已不再生成该命令。
 
+### 受管代理核心升级与回滚
+
+在 Linux amd64/arm64 的 systemd 主机上，以 root 安装同一个 `cfm-agent`，上报地址使用 `https://你的面板域名/update`。进入面板 SBX，选中该服务器并启用代理管理，然后执行 `sudo systemctl edit cf-probe.service`，将面板一次性显示的配置保存到服务覆盖文件：
+
+```ini
+[Service]
+Environment="CFM_PROXY_TOKEN=面板生成的该服务器令牌"
+```
+
+将覆盖文件权限设为 `0600`，执行 `sudo systemctl restart cf-probe.service`。回到 SBX 安装核心并创建节点。Xray 和 sing-box 由 Agent 下载和管理。撤销 SBX 授权后，监控继续上报。
+
+在已启用代理管理的 Linux amd64/arm64 系统级 Agent 上，先在 SBX 查询所选核心状态。升级目标为 Agent 固定的 sing-box `1.14.6` 或 Xray `26.11.9`，使用安装功能相同的官方发布包和内置 SHA-256。与安装版本相同则直接完成，不会下载或重启。高于固定版本的核心不会通过升级降级。
+
+切换二进制前，服务必须正在运行且使用 Agent 生成的 systemd 单元，目标二进制必须通过当前配置检查。切换会重启代理服务，可能中断连接。成功升级后可以回滚一次，只恢复 Agent 为该次升级保存并校验过的旧二进制。回滚也使用当前配置。服务启动验证失败时，Agent 恢复切换前的二进制并验证服务。中断的切换会在 Agent 启动时尝试恢复。若面板提示需要恢复，请在本机检查受管核心目录下的 `.release` 记录和备份，以及对应 systemd 服务。
+
 ## Windows 安装
 
 请使用管理员权限打开 PowerShell，然后执行：
